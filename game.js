@@ -123,8 +123,8 @@ function preload() {
     const powerUpGraphics = this.make.graphics({ x: 0, y: 0, add: false });
     powerUpGraphics.fillStyle(0xff00ff);
     powerUpGraphics.fillCircle(15, 15, 15);
-    powerUpGraphics.fillStyle(0xffffff);
-    powerUpGraphics.fillText('P', 8, 20, { fontSize: '16px', fontStyle: 'bold' });
+    powerUpGraphics.lineStyle(2, 0xffffff);
+    powerUpGraphics.strokeCircle(15, 15, 15);
     powerUpGraphics.generateTexture('powerup', 30, 30);
     
     // Generate star particles
