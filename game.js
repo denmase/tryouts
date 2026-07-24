@@ -75,7 +75,14 @@ function preload() {
     // Generate enemy ship sprite (type 3 - fast attacker)
     const enemy3Graphics = this.make.graphics({ x: 0, y: 0, add: false });
     enemy3Graphics.fillStyle(0x00ff00);
-    enemy3Graphics.fillDiamond(20, 20, 35, 35);
+    // Create diamond shape using path
+    enemy3Graphics.beginPath();
+    enemy3Graphics.moveTo(20, 2);
+    enemy3Graphics.lineTo(38, 20);
+    enemy3Graphics.lineTo(20, 38);
+    enemy3Graphics.lineTo(2, 20);
+    enemy3Graphics.closePath();
+    enemy3Graphics.fillPath();
     enemy3Graphics.fillStyle(0xffffff);
     enemy3Graphics.fillCircle(20, 15, 5);
     enemy3Graphics.generateTexture('enemy3', 40, 40);
