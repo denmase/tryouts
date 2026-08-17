@@ -125,7 +125,9 @@ negative.
 |---|---|---|
 | `InpSymbols` | `EURUSD,GBPUSD,XAUUSD` | one instance trades all |
 | `InpSignalTF` | M15 | profiles come from M1, VWAPs from M5 |
-| `InpBrokerGMTOffset` | 2 | **set this correctly** — all session anchors depend on it |
+| `InpAutoGMTOffset` | true | detects the broker offset live; see below |
+| `InpGMTOffsetWinter` | 2 | fallback **standard-time** offset (FBS/EET = 2) |
+| `InpBrokerDST` | DST_EU | fallback DST rule, used in the tester |
 | `InpMinProbability` | 0.56 | raise to trade less and better |
 | `InpRiskCapPct` | 0.90 | hard ceiling per trade |
 | `InpKellyFraction` | 0.020 | see note above; raising this is not free |
@@ -138,9 +140,21 @@ negative.
 
 Read these before risking money.
 
-- **`InpBrokerGMTOffset` is not auto-detected.** Every session anchor, the
-  Asian range and the trading window derive from it. Wrong offset, wrong
-  everything. It also does not follow DST — check it when the clocks change.
+- **The broker GMT offset is detected live but declared in the tester.**
+  Live it comes from `TimeTradeServer() − TimeGMT()`, re-checked hourly, so
+  DST switchovers on either side are picked up without a restart. In the
+  Strategy Tester those clocks are modelled rather than real, so the tester
+  falls back to `InpGMTOffsetWinter` plus `InpBrokerDST`. Set the winter
+  value to your server's **standard-time** offset (EET brokers, FBS included:
+  `2`) and leave the rule on `DST_EU` unless your server says otherwise. The
+  panel prints the resolved offset and the GMT clock — if that clock is
+  wrong, every session anchor is wrong with it, and it will look like bad
+  signals rather than a bad clock.
+- **Live detection depends on the host machine's timezone being right.**
+  `TimeGMT()` is derived from the OS clock and its timezone setting, not from
+  the network. A VPS left on the wrong timezone yields a wrong offset. For a
+  UK host this hides all winter, because London and GMT coincide until the
+  last Sunday in March.
 - **The weights are hand-set priors, not fitted.** `p` is a well-behaved
   ranking score; it is *not* a calibrated probability until you have measured
   hit rate by `p` bucket on your own broker's data. Until then treat Kelly

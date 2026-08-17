@@ -76,6 +76,13 @@ enum ENUM_FLOWMODE
    FLOW_PROXY                 // force M1 close-location proxy
   };
 
+enum ENUM_DSTRULE
+  {
+   DST_NONE = 0,              // server stays on one offset all year
+   DST_EU,                    // EET/EEST -- last Sun Mar to last Sun Oct
+   DST_US                     // 2nd Sun Mar to 1st Sun Nov
+  };
+
 //==================================================================//
 //  INPUTS                                                           //
 //==================================================================//
@@ -83,7 +90,9 @@ input group                 "=== Universe ==="
 input string   InpSymbols            = "EURUSD,GBPUSD,XAUUSD";  // Symbols (comma separated)
 input ENUM_TIMEFRAMES InpSignalTF    = PERIOD_M15;              // Signal timeframe
 input long     InpMagic              = 20260817;                // Magic number
-input int      InpBrokerGMTOffset    = 2;                       // Broker server offset from GMT (hours)
+input bool     InpAutoGMTOffset      = true;                    // Auto-detect broker GMT offset (live)
+input int      InpGMTOffsetWinter    = 2;                       // Fallback: broker STANDARD-time offset (hours)
+input ENUM_DSTRULE InpBrokerDST      = DST_EU;                  // Fallback: broker DST rule (tester / detect fail)
 
 input group                 "=== Volume Profile ==="
 input int      InpVPBins             = 220;                     // Profile bins (resolution)
@@ -355,12 +364,133 @@ double Sigmoid(const double lo)
    return 1.0/(1.0+MathExp(-lo));
   }
 
+//==================================================================//
+//  BROKER GMT OFFSET                                                //
+//                                                                   //
+//  Every session anchor, the Asian range and the trading window are  //
+//  derived from broker-server time minus this offset, so getting it  //
+//  wrong quietly mis-anchors the entire engine.                      //
+//                                                                   //
+//  Live, the terminal already knows it: TimeTradeServer() is the     //
+//  running server clock and TimeGMT() is real GMT from the machine's //
+//  own timezone, so their difference IS the offset -- and because    //
+//  both sides track their own daylight-saving rules independently,   //
+//  the difference follows every switchover on its own. That matters  //
+//  more than it sounds: broker DST and local DST do not change on    //
+//  the same dates, so there are gap weeks each spring and autumn in  //
+//  which ANY fixed constant is wrong by an hour.                     //
+//                                                                   //
+//  In the Strategy Tester those clocks are modelled rather than      //
+//  real, so detection is not trusted there. The tester instead uses  //
+//  the declared standard-time offset plus an explicit DST rule,      //
+//  which keeps a multi-year backtest correctly anchored across the   //
+//  switchovers rather than an hour out for half of every year.       //
+//==================================================================//
+int GmtOffsetSec = 0;                    // resolved at init, refreshed hourly
+
+//--- nth Sunday of a month (n>=1), midnight ------------------------
+datetime NthSundayOf(const int year,const int month,const int n)
+  {
+   MqlDateTime t;
+   t.year=year; t.mon=month; t.day=1;
+   t.hour=0; t.min=0; t.sec=0;
+   datetime d=StructToTime(t);
+   MqlDateTime x;
+   TimeToStruct(d,x);
+   int toFirst=(7-x.day_of_week)%7;                 // day_of_week 0 = Sunday
+   return (datetime)((long)d + (long)(toFirst+7*(n-1))*86400);
+  }
+
+//--- last Sunday of a 31-day month, midnight ------------------------
+datetime LastSundayOf31(const int year,const int month)
+  {
+   MqlDateTime t;
+   t.year=year; t.mon=month; t.day=31;
+   t.hour=0; t.min=0; t.sec=0;
+   datetime d=StructToTime(t);
+   MqlDateTime x;
+   TimeToStruct(d,x);
+   return (datetime)((long)d - (long)x.day_of_week*86400);
+  }
+
+bool InDST(const datetime approxGMT,const ENUM_DSTRULE rule)
+  {
+   if(rule==DST_NONE) return false;
+   MqlDateTime x;
+   TimeToStruct(approxGMT,x);
+
+   if(rule==DST_EU)
+     {
+      datetime s=(datetime)((long)LastSundayOf31(x.year,3)  + 3600);   // 01:00 UTC
+      datetime e=(datetime)((long)LastSundayOf31(x.year,10) + 3600);
+      return (approxGMT>=s && approxGMT<e);
+     }
+
+   datetime s=(datetime)((long)NthSundayOf(x.year,3,2) + 2*3600);
+   datetime e=(datetime)((long)NthSundayOf(x.year,11,1)+ 2*3600);
+   return (approxGMT>=s && approxGMT<e);
+  }
+
+//--- declared offset for a moment in time, used as the fallback ----
+int FallbackOffsetSec(const datetime serverTime)
+  {
+   int base=InpGMTOffsetWinter*3600;
+   //  The DST test wants GMT but GMT is what we are solving for. Using
+   //  server time as the stand-in is off by at most the offset itself,
+   //  which only matters within a few hours of a switchover.
+   if(InDST(serverTime,InpBrokerDST)) base+=3600;
+   return base;
+  }
+
+void ResolveGMTOffset(const bool announce)
+  {
+   datetime srv=TimeTradeServer();
+   if(srv<=0) srv=TimeCurrent();
+
+   int resolved=FallbackOffsetSec(srv);
+   string how="declared";
+
+   if(InpAutoGMTOffset && !MQLInfoInteger(MQL_TESTER))
+     {
+      datetime gmt=TimeGMT();
+      if(srv>0 && gmt>0)
+        {
+         long d=(long)srv-(long)gmt;
+         //  Round to the nearest half hour -- a handful of servers sit
+         //  on :30 -- and sanity-check the range. Over a weekend
+         //  TimeCurrent() can be stale by days; the range guard is what
+         //  catches that and falls back rather than anchoring to
+         //  Friday's clock.
+         long r=(long)MathRound((double)d/1800.0)*1800;
+         if(r>=-12*3600 && r<=14*3600)
+           {
+            resolved=(int)r;
+            how="detected";
+           }
+         else
+            PrintFormat("[LVF] GMT offset detection out of range (%.1f h) - using declared value",
+                        (double)d/3600.0);
+        }
+     }
+
+   if(resolved!=GmtOffsetSec || announce)
+     {
+      if(GmtOffsetSec!=0 && resolved!=GmtOffsetSec)
+         PrintFormat("[LVF] broker GMT offset changed %+.1f -> %+.1f h (%s) - DST switchover",
+                     (double)GmtOffsetSec/3600.0,(double)resolved/3600.0,how);
+      else
+         PrintFormat("[LVF] broker GMT offset %+.1f h (%s)",
+                     (double)resolved/3600.0,how);
+     }
+   GmtOffsetSec=resolved;
+  }
+
 //  Offsets are done in signed long space on purpose: a negative
 //  broker offset cast straight to datetime wraps and produces
 //  nonsense anchors.
 datetime GMTNow()
   {
-   return (datetime)((long)TimeCurrent() - (long)InpBrokerGMTOffset*3600);
+   return (datetime)((long)TimeCurrent() - (long)GmtOffsetSec);
   }
 
 int GMTHour()
@@ -389,7 +519,7 @@ datetime SessionAnchorTime(const int backSessions)
    long a = (long)StructToTime(t);
    if(a > (long)gmt) a -= 86400;
    a -= (long)backSessions*86400;
-   return (datetime)(a + (long)InpBrokerGMTOffset*3600);   // back to server time
+   return (datetime)(a + (long)GmtOffsetSec);   // back to server time
   }
 
 datetime WeekAnchorTime()
@@ -402,7 +532,7 @@ datetime WeekAnchorTime()
    t.hour = InpSessionAnchorHour; t.min=0; t.sec=0;
    long a = (long)StructToTime(t) - (long)back*86400;
    if(a > (long)gmt) a -= 7*86400;
-   return (datetime)(a + (long)InpBrokerGMTOffset*3600);
+   return (datetime)(a + (long)GmtOffsetSec);
   }
 
 //==================================================================//
@@ -1701,6 +1831,16 @@ int CountPositions(const string sym="")
 //==================================================================//
 void RollDailyState()
   {
+   //  Re-resolve the broker offset hourly. Switchovers happen at the
+   //  weekend, but an hourly check costs two clock reads and means a
+   //  restart is never needed to pick one up.
+   static datetime lastOffsetCheck=0;
+   if(TimeCurrent()-lastOffsetCheck>=3600)
+     {
+      lastOffsetCheck=TimeCurrent();
+      ResolveGMTOffset(false);
+     }
+
    MqlDateTime t;
    TimeToStruct(TimeCurrent(),t);
    datetime today = StringToTime(StringFormat("%04d.%02d.%02d",t.year,t.mon,t.day));
@@ -2278,10 +2418,22 @@ void DrawPanel()
    double eq=AccountInfoDouble(ACCOUNT_EQUITY);
    double dd=(DayStartEq>0.0)?((eq-DayStartEq)/DayStartEq*100.0):0.0;
 
+   MqlDateTime gt;
+   TimeToStruct(GMTNow(),gt);
+
    PanelLine(line++,"LVF  Liquidity / Value / Flow",clrWhite);
    PanelLine(line++,StringFormat("equity %.2f   day %+.2f%%   %s",
              eq,dd,(TradingHalted?("HALT: "+HaltReason):"live")),
              TradingHalted?clrRed:clrLightGray);
+   //  Offset on the panel on purpose: if the GMT clock below reads
+   //  wrong, every session anchor in the engine is wrong with it, and
+   //  that is the one failure that looks like bad signals rather than
+   //  a bad clock.
+   PanelLine(line++,StringFormat("GMT %02d:%02d   broker offset %+.1fh %s   session %s",
+             gt.hour,gt.min,(double)GmtOffsetSec/3600.0,
+             ((InpAutoGMTOffset && !MQLInfoInteger(MQL_TESTER))?"auto":"declared"),
+             (SessionOK()?"open":"closed")),
+             clrLightGray);
    PanelLine(line++,"------------------------------------------------",clrDimGray);
 
    for(int i=0;i<SymCount;i++)
@@ -2385,6 +2537,9 @@ int OnInit()
 
    Trade.SetExpertMagicNumber(InpMagic);
    Trade.SetAsyncMode(false);
+
+   //  Resolve before anything reads a session anchor.
+   ResolveGMTOffset(true);
 
    DayStartEq = AccountInfoDouble(ACCOUNT_EQUITY);
    PeakEquity = DayStartEq;
